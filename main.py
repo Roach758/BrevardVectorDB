@@ -25,6 +25,9 @@ from sentence_transformers import SentenceTransformer
 import yt_dlp
 
 from db import (
+    get_archive_stats,
+    get_laws_collection,
+    get_meetings_collection,
     get_transcripts_collection,
     get_videos_by_ids,
     init_databases,
@@ -108,6 +111,10 @@ class IngestResponse(BaseModel):
 
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, description="Natural language search query or exact phrase")
+    collection: str = Field(
+        default="transcripts",
+        description="Target collection: 'all', 'transcripts', 'meetings', or 'laws'",
+    )
     mode: str = Field(
         default="top_k",
         description="Search mode: 'top_k' (best N), 'semantic_all' (all chunks >= min_score), or 'keyword' (exhaustive exact phrase scan)",
@@ -119,22 +126,25 @@ class SearchRequest(BaseModel):
 
 
 class SearchResult(BaseModel):
-    video_id: str
+    collection: str = "transcripts"
+    reference: str = ""
+    video_id: str = ""
     title: str
-    url: str
-    timestamped_url: str
-    channel: str
-    upload_date: str
-    duration: int
-    start_time: float
-    end_time: float
-    speakers: str
+    url: str = ""
+    timestamped_url: str = ""
+    channel: str = ""
+    upload_date: str = ""
+    duration: int = 0
+    start_time: float = 0.0
+    end_time: float = 0.0
+    speakers: str = ""
     score: float
     text: str
 
 
 class SearchResponse(BaseModel):
     query: str
+    collection: str = "transcripts"
     mode: str
     total_matches: int
     results: list[SearchResult]
@@ -271,6 +281,18 @@ def _build_timestamped_url(base_url: str, start_time: float) -> str:
 def health_check() -> dict:
     """Return service health and detected compute device."""
     return {"status": "ok", "device": get_device()}
+
+
+@app.get("/stats")
+def get_stats() -> dict:
+    """Return archive telemetry across ChromaDB collections, SQLite tables, and GPU device."""
+    return {
+        "status": "ok",
+        "device": get_device(),
+        "whisper_model": WHISPER_MODEL_NAME,
+        "embedding_model": EMBEDDING_MODEL_NAME,
+        **get_archive_stats(),
+    }
 
 
 @app.get("/logs")
@@ -422,95 +444,215 @@ def ingest_video(request: IngestRequest) -> IngestResponse:
                     logger.warning("Could not remove temp audio file: %s", audio_path)
 
 
-def _build_search_results(
+def _build_collection_results(
+    col_key: str,
     documents: list[str],
     metadatas: list[dict],
     scores: list[float],
     speaker_filter: str | None = None,
 ) -> list[SearchResult]:
-    """Join ChromaDB hits with SQLite metadata and build SearchResult items."""
-    video_ids = list({meta["video_id"] for meta in metadatas if "video_id" in meta})
-    videos_by_id = get_videos_by_ids(video_ids)
+    """Normalize hits from transcripts, meeting_documents, or florida_laws into SearchResult items."""
     speaker_needle = speaker_filter.strip().lower() if speaker_filter else ""
-
     results: list[SearchResult] = []
-    for text, meta, score in zip(documents, metadatas, scores):
-        chunk_speakers = meta.get("speakers", "")
-        if speaker_needle and speaker_needle not in chunk_speakers.lower():
-            continue
 
-        vid = meta["video_id"]
-        start_time = float(meta.get("start_time", 0.0))
-        end_time = float(meta.get("end_time", start_time))
-        video_info = videos_by_id.get(
-            vid,
-            {
-                "title": meta.get("title") or f"YouTube Video ({vid})",
-                "url": f"https://www.youtube.com/watch?v={vid}",
-                "channel": meta.get("channel", ""),
-                "upload_date": meta.get("upload_date", ""),
-                "duration": int(meta.get("duration", 0)),
-            },
-        )
-        base_url = video_info["url"]
+    if col_key == "transcripts":
+        video_ids = list({meta["video_id"] for meta in metadatas if meta and "video_id" in meta})
+        videos_by_id = get_videos_by_ids(video_ids)
 
-        results.append(
-            SearchResult(
-                video_id=vid,
-                title=video_info["title"],
-                url=base_url,
-                timestamped_url=_build_timestamped_url(base_url, start_time),
-                channel=video_info.get("channel") or meta.get("channel", ""),
-                upload_date=video_info.get("upload_date") or meta.get("upload_date", ""),
-                duration=int(video_info.get("duration") or meta.get("duration", 0)),
-                start_time=start_time,
-                end_time=end_time,
-                speakers=chunk_speakers,
-                score=round(score, 4),
-                text=text,
+        for text, meta, score in zip(documents, metadatas, scores):
+            meta = meta or {}
+            chunk_speakers = meta.get("speakers", "")
+            if speaker_needle and speaker_needle not in chunk_speakers.lower():
+                continue
+
+            vid = meta.get("video_id", "")
+            start_time = float(meta.get("start_time", 0.0))
+            end_time = float(meta.get("end_time", start_time))
+            video_info = videos_by_id.get(
+                vid,
+                {
+                    "title": meta.get("title") or f"YouTube Video ({vid})",
+                    "url": f"https://www.youtube.com/watch?v={vid}" if vid else "",
+                    "channel": meta.get("channel", ""),
+                    "upload_date": meta.get("upload_date", ""),
+                    "duration": int(meta.get("duration", 0)),
+                },
             )
-        )
+            base_url = video_info["url"]
+            results.append(
+                SearchResult(
+                    collection="transcripts",
+                    reference=vid,
+                    video_id=vid,
+                    title=video_info["title"],
+                    url=base_url,
+                    timestamped_url=_build_timestamped_url(base_url, start_time) if base_url else "",
+                    channel=video_info.get("channel") or meta.get("channel", ""),
+                    upload_date=video_info.get("upload_date") or meta.get("upload_date", ""),
+                    duration=int(video_info.get("duration") or meta.get("duration", 0)),
+                    start_time=start_time,
+                    end_time=end_time,
+                    speakers=chunk_speakers,
+                    score=round(score, 4),
+                    text=text,
+                )
+            )
+        return results
+
+    if speaker_needle:
+        # Speaker filtering applies exclusively to speaker-diarized video transcripts.
+        return []
+
+    if col_key == "meetings":
+        for text, meta, score in zip(documents, metadatas, scores):
+            meta = meta or {}
+            meeting_title = meta.get("meeting_title") or meta.get("folder_name") or "Board Agenda Packet"
+            file_name = meta.get("file_name", "Document")
+            file_type = str(meta.get("file_type", "")).upper()
+            meeting_date = meta.get("meeting_date", "")
+            ref = f"{file_name} ({file_type})" if file_type else file_name
+            results.append(
+                SearchResult(
+                    collection="meetings",
+                    reference=ref,
+                    title=meeting_title,
+                    upload_date=meeting_date,
+                    channel=file_type or "DOCUMENT",
+                    score=round(score, 4),
+                    text=text,
+                )
+            )
+        return results
+
+    if col_key == "laws":
+        for text, meta, score in zip(documents, metadatas, scores):
+            meta = meta or {}
+            section = meta.get("section", "")
+            chapter = meta.get("chapter", "")
+            category = meta.get("category", "Florida Statutes")
+            catchline = meta.get("catchline", "")
+            title = f"Fla. Stat. § {section} — {catchline}" if catchline else f"Fla. Stat. § {section}"
+            ref = f"Chapter {chapter} · {category}" if chapter else category
+            results.append(
+                SearchResult(
+                    collection="laws",
+                    reference=ref,
+                    title=title,
+                    channel=category,
+                    score=round(score, 4),
+                    text=text,
+                )
+            )
+        return results
+
     return results
+
+
+def _resolve_target_collections(collection_arg: str) -> list[tuple[str, object]]:
+    """Map collection selector to (col_key, chromadb.Collection) pairs."""
+    normalized = (collection_arg or "transcripts").strip().lower()
+    mapping = {
+        "transcripts": ("transcripts", get_transcripts_collection),
+        "meetings": ("meetings", get_meetings_collection),
+        "laws": ("laws", get_laws_collection),
+    }
+    if normalized == "all":
+        keys = ["transcripts", "meetings", "laws"]
+    elif normalized in mapping:
+        keys = [normalized]
+    else:
+        keys = ["transcripts"]
+
+    resolved = []
+    for k in keys:
+        try:
+            col = mapping[k][1]()
+            if col.count() > 0:
+                resolved.append((k, col))
+        except Exception as exc:
+            logger.warning("Collection '%s' unavailable: %s", k, exc)
+    return resolved
 
 
 @app.post("/search", response_model=SearchResponse)
 def search_transcripts(request: SearchRequest) -> SearchResponse:
     """
-    Search transcripts using one of three modes:
+    Search across transcripts, meeting agendas/PDFs, and Florida Statutes using:
     - 'top_k': top-N most semantically similar chunks (default).
-    - 'semantic_all': EVERY chunk across the database meeting `min_score`.
-    - 'keyword': exhaustive case-insensitive phrase scan across all chunks (no GPU needed).
+    - 'semantic_all': EVERY chunk meeting `min_score`.
+    - 'keyword': exhaustive case-insensitive phrase scan (no GPU needed).
     """
-    collection = get_transcripts_collection()
-    total_count = collection.count()
-    if total_count == 0:
-        return SearchResponse(query=request.query, mode=request.mode, total_matches=0, results=[])
-
-    where_filter = {"video_id": request.video_id} if request.video_id else None
-
-    # Mode 1: Exhaustive keyword/phrase scan (finds 100% of exact mentions across hours of video)
-    if request.mode == "keyword":
-        raw = collection.get(where=where_filter, include=["documents", "metadatas"])
-        needle = request.query.strip().lower()
-        matched_docs: list[str] = []
-        matched_metas: list[dict] = []
-        matched_scores: list[float] = []
-
-        for doc, meta in zip(raw.get("documents", []), raw.get("metadatas", [])):
-            if needle in doc.lower():
-                matched_docs.append(doc)
-                matched_metas.append(meta)
-                matched_scores.append(1.0)
-
-        results = _build_search_results(
-            matched_docs, matched_metas, matched_scores, speaker_filter=request.speaker
-        )
-        results.sort(key=lambda r: (r.upload_date, r.video_id, r.start_time))
+    targets = _resolve_target_collections(request.collection)
+    if not targets:
         return SearchResponse(
             query=request.query,
+            collection=request.collection,
             mode=request.mode,
-            total_matches=len(results),
-            results=results,
+            total_matches=0,
+            results=[],
+        )
+
+    logger.info(
+        "Search pipeline invoked: query=%r collection=%s mode=%s top_k=%d",
+        request.query,
+        request.collection,
+        request.mode,
+        request.top_k,
+    )
+
+    # Mode 1: Exhaustive keyword/phrase scan (batched for 54k+ chunks, zero VRAM required)
+    if request.mode == "keyword":
+        needle = request.query.strip().lower()
+        all_results: list[SearchResult] = []
+        batch_size = 2500
+
+        for col_key, collection in targets:
+            where_filter = (
+                {"video_id": request.video_id}
+                if (col_key == "transcripts" and request.video_id)
+                else None
+            )
+            matched_docs: list[str] = []
+            matched_metas: list[dict] = []
+            matched_scores: list[float] = []
+
+            if where_filter:
+                raw = collection.get(where=where_filter, include=["documents", "metadatas"])
+                batches = [(raw.get("documents", []), raw.get("metadatas", []))]
+            else:
+                total = collection.count()
+                batches = []
+                for offset in range(0, total, batch_size):
+                    batch = collection.get(
+                        limit=batch_size,
+                        offset=offset,
+                        include=["documents", "metadatas"],
+                    )
+                    batches.append((batch.get("documents", []), batch.get("metadatas", [])))
+
+            for docs_batch, metas_batch in batches:
+                for doc, meta in zip(docs_batch, metas_batch):
+                    if doc and needle in doc.lower():
+                        matched_docs.append(doc)
+                        matched_metas.append(meta or {})
+                        matched_scores.append(1.0)
+
+            col_results = _build_collection_results(
+                col_key,
+                matched_docs,
+                matched_metas,
+                matched_scores,
+                speaker_filter=request.speaker,
+            )
+            all_results.extend(col_results)
+
+        all_results.sort(key=lambda r: (r.collection, r.upload_date, r.video_id, r.start_time))
+        return SearchResponse(
+            query=request.query,
+            collection=request.collection,
+            mode=request.mode,
+            total_matches=len(all_results),
+            results=all_results,
         )
 
     # Mode 2 & 3: Semantic vector search ('top_k' or 'semantic_all')
@@ -529,35 +671,57 @@ def search_transcripts(request: SearchRequest) -> SearchResponse:
             purge_vram(embedder, label="SentenceTransformer (search)")
             embedder = None
 
-    n_results = total_count if request.mode == "semantic_all" else min(request.top_k, total_count)
-    raw = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=n_results,
-        where=where_filter,
-        include=["documents", "metadatas", "distances"],
-    )
+    combined_results: list[SearchResult] = []
+    for col_key, collection in targets:
+        col_count = collection.count()
+        if col_count == 0:
+            continue
+        where_filter = (
+            {"video_id": request.video_id}
+            if (col_key == "transcripts" and request.video_id)
+            else None
+        )
+        n_results = col_count if request.mode == "semantic_all" else min(request.top_k, col_count)
+        raw = collection.query(
+            query_embeddings=[query_embedding],
+            n_results=n_results,
+            where=where_filter,
+            include=["documents", "metadatas", "distances"],
+        )
 
-    documents = raw.get("documents", [[]])[0]
-    metadatas = raw.get("metadatas", [[]])[0]
-    distances = raw.get("distances", [[]])[0]
-    scores = [max(0.0, 1.0 - float(d)) for d in distances]
+        documents = raw.get("documents", [[]])[0]
+        metadatas = raw.get("metadatas", [[]])[0]
+        distances = raw.get("distances", [[]])[0]
+        scores = [max(0.0, 1.0 - float(d)) for d in distances]
 
-    if request.mode == "semantic_all":
-        filtered = [
-            (doc, meta, sc)
-            for doc, meta, sc in zip(documents, metadatas, scores)
-            if sc >= request.min_score
-        ]
-        documents = [x[0] for x in filtered]
-        metadatas = [x[1] for x in filtered]
-        scores = [x[2] for x in filtered]
+        if request.mode == "semantic_all":
+            filtered = [
+                (doc, meta, sc)
+                for doc, meta, sc in zip(documents, metadatas, scores)
+                if sc >= request.min_score
+            ]
+            documents = [x[0] for x in filtered]
+            metadatas = [x[1] for x in filtered]
+            scores = [x[2] for x in filtered]
 
-    results = _build_search_results(
-        documents, metadatas, scores, speaker_filter=request.speaker
-    )
+        combined_results.extend(
+            _build_collection_results(
+                col_key,
+                documents,
+                metadatas,
+                scores,
+                speaker_filter=request.speaker,
+            )
+        )
+
+    combined_results.sort(key=lambda r: r.score, reverse=True)
+    if request.mode == "top_k" and len(targets) > 1:
+        combined_results = combined_results[: request.top_k]
+
     return SearchResponse(
         query=request.query,
+        collection=request.collection,
         mode=request.mode,
-        total_matches=len(results),
-        results=results,
+        total_matches=len(combined_results),
+        results=combined_results,
     )

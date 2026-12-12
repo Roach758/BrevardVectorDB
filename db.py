@@ -13,6 +13,7 @@ BASE_DIR = Path(__file__).resolve().parent
 SQLITE_DB_PATH = BASE_DIR / "videos.db"
 CHROMA_STORAGE_PATH = BASE_DIR / "chroma_storage"
 CHROMA_COLLECTION_NAME = "transcripts"
+CHROMA_MEETINGS_COLLECTION = "meeting_documents"
 CHROMA_LAWS_COLLECTION = "florida_laws"
 SQLITE_LAWS_DB_PATH = BASE_DIR / "laws.db"
 
@@ -73,6 +74,17 @@ def get_transcripts_collection(
     )
 
 
+def get_meetings_collection(
+    client: Any = None,
+) -> chromadb.Collection:
+    """Get or create the local ChromaDB collection for meeting agendas and PDFs."""
+    chroma_client = client or get_chroma_client()
+    return chroma_client.get_or_create_collection(
+        name=CHROMA_MEETINGS_COLLECTION,
+        metadata={"hnsw:space": "cosine"},
+    )
+
+
 def get_laws_collection(
     client: Any = None,
 ) -> chromadb.Collection:
@@ -84,8 +96,66 @@ def get_laws_collection(
     )
 
 
+def get_archive_stats() -> dict[str, int]:
+    """Return live vector and relational counts across the entire local archive."""
+    client = get_chroma_client()
+    counts = {
+        "transcripts_vectors": 0,
+        "meetings_vectors": 0,
+        "laws_vectors": 0,
+        "total_vectors": 0,
+        "videos_count": 0,
+        "statute_chapters": 0,
+        "statute_sections": 0,
+    }
+    col_map = {
+        "transcripts_vectors": CHROMA_COLLECTION_NAME,
+        "meetings_vectors": CHROMA_MEETINGS_COLLECTION,
+        "laws_vectors": CHROMA_LAWS_COLLECTION,
+    }
+    for key, col_name in col_map.items():
+        try:
+            counts[key] = client.get_collection(col_name).count()
+        except Exception:
+            counts[key] = 0
+    counts["total_vectors"] = (
+        counts["transcripts_vectors"]
+        + counts["meetings_vectors"]
+        + counts["laws_vectors"]
+    )
+
+    if SQLITE_DB_PATH.exists():
+        try:
+            with sqlite3.connect(SQLITE_DB_PATH) as conn:
+                counts["videos_count"] = int(
+                    conn.execute("SELECT COUNT(*) FROM videos").fetchone()[0]
+                )
+        except Exception:
+            pass
+
+    if SQLITE_LAWS_DB_PATH.exists():
+        try:
+            with sqlite3.connect(SQLITE_LAWS_DB_PATH) as conn:
+                counts["statute_chapters"] = int(
+                    conn.execute("SELECT COUNT(*) FROM chapters").fetchone()[0]
+                )
+                counts["statute_sections"] = int(
+                    conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0]
+                )
+        except Exception:
+            pass
+
+    return counts
+
+
 def init_databases() -> None:
-    """Initialize both SQLite and ChromaDB local storage."""
+    """Initialize both SQLite and ChromaDB local storage (auto-unpacking archive if needed)."""
+    try:
+        from unpack_db import ensure_database_unpacked
+
+        ensure_database_unpacked()
+    except Exception:
+        pass
     init_sqlite()
     get_transcripts_collection()
 
