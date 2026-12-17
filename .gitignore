@@ -7,12 +7,14 @@ __pycache__/
 # Temporary audio / download staging
 temp/
 _temp_brevard_vector_db.zip
+_temp_pack_brevard_vector_db.zip
 dist_package/
 New folder/
 
 # Unpacked ChromaDB directory (exceeds GitHub's 100 MB single-file limit;
 # tracked via compressed 80 MB split archives in db_archive/ and unpacked via unpack_db.py)
 chroma_storage/
+chroma_db/
 
 # Raw source HTML/PDF staging folders (vectorized into chroma_storage & laws.db)
 agendas/

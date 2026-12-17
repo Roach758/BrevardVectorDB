@@ -18,6 +18,7 @@ torch>=2.5.0
 sentence-transformers>=3.3.0
 transformers>=4.46.0
 
-# Text Splitting & Vector Database
+# Text Splitting, Spreadsheets & Vector Database
 langchain-text-splitters>=0.3.2
 chromadb>=0.5.20
+openpyxl>=3.1.2

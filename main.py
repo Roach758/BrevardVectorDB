@@ -36,6 +36,7 @@ from db import (
     upsert_video_metadata,
 )
 from diarization import assign_speakers, load_audio_16k_mono
+from unpack_db import ensure_database_unpacked
 
 logging.basicConfig(
     level=logging.INFO,
@@ -71,10 +72,19 @@ BGE_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages
 _gpu_lock = threading.Lock()
 
 
+def _load_sentence_transformer(device: str) -> SentenceTransformer:
+    """Load cached BGE model offline first to avoid network stalls, downloading only on first run."""
+    try:
+        return SentenceTransformer(EMBEDDING_MODEL_NAME, device=device, local_files_only=True)
+    except Exception:
+        return SentenceTransformer(EMBEDDING_MODEL_NAME, device=device)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Ensure local databases and temp directory exist on startup."""
+    """Ensure local databases are unpacked and initialized on startup."""
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_database_unpacked()
     init_databases()
     logger.info("Local databases initialized. Device=%s", get_device())
     yield
@@ -499,30 +509,38 @@ def _build_collection_results(
             )
         return results
 
-    if speaker_needle:
-        # Speaker filtering applies exclusively to speaker-diarized video transcripts.
-        return []
-
     if col_key == "meetings":
         for text, meta, score in zip(documents, metadatas, scores):
             meta = meta or {}
+            verified_speaker = str(meta.get("verified_speaker") or "")
+            if speaker_needle and speaker_needle not in verified_speaker.lower():
+                continue
             meeting_title = meta.get("meeting_title") or meta.get("folder_name") or "Board Agenda Packet"
             file_name = meta.get("file_name", "Document")
             file_type = str(meta.get("file_type", "")).upper()
             meeting_date = meta.get("meeting_date", "")
+            direct_url = str(meta.get("direct_url") or "")
+            clickable_url = direct_url if direct_url.startswith("http") else ""
             ref = f"{file_name} ({file_type})" if file_type else file_name
             results.append(
                 SearchResult(
                     collection="meetings",
                     reference=ref,
                     title=meeting_title,
+                    url=clickable_url,
+                    timestamped_url=clickable_url,
                     upload_date=meeting_date,
                     channel=file_type or "DOCUMENT",
+                    speakers=verified_speaker,
                     score=round(score, 4),
                     text=text,
                 )
             )
         return results
+
+    if speaker_needle:
+        # Speaker filtering applies to speaker-diarized transcripts and verified-speaker logs.
+        return []
 
     if col_key == "laws":
         for text, meta, score in zip(documents, metadatas, scores):
@@ -660,7 +678,7 @@ def search_transcripts(request: SearchRequest) -> SearchResponse:
         device = get_device()
         embedder = None
         try:
-            embedder = SentenceTransformer(EMBEDDING_MODEL_NAME, device=device)
+            embedder = _load_sentence_transformer(device)
             prefixed_query = f"{BGE_QUERY_INSTRUCTION}{request.query}"
             query_embedding = embedder.encode(
                 prefixed_query,

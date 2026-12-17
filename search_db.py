@@ -2,8 +2,8 @@
 BrevardVectorDB Unified Search Tool (for Google Antigravity, Grokbot, and CLI users).
 
 Searches across all three vector collections and two relational SQLite databases:
-  1. `transcripts`       (5,454 chunks from 80 Brevard School Board video transcripts)
-  2. `meeting_documents` (39,165 chunks from 1,663 agendas, minutes, and attachment PDFs)
+  1. `transcripts`       (6,067 chunks from 84 Brevard School Board video transcripts)
+  2. `meeting_documents` (39,266 chunks from 1,664 agendas, minutes, PDFs, and verified forensic logs)
   3. `florida_laws`      (9,435 chunks from 69 chapters / 2,422 sections of Florida Statutes)
 
 Supports two search modes:
@@ -11,6 +11,7 @@ Supports two search modes:
   - Keyword Search (`--keyword`): instant exact-phrase scan (works without a GPU or AI models)
 
 Usage examples:
+  python search_db.py "fund balance reserve Chief Financial Officer"
   python search_db.py "cell phone policy"
   python search_db.py "public comment time limit" --collection all --top-k 5
   python search_db.py "1006.07" --collection laws --keyword
@@ -21,7 +22,6 @@ import argparse
 import os
 from pathlib import Path
 import sqlite3
-import sys
 from typing import Any
 
 from unpack_db import ensure_database_unpacked
@@ -33,12 +33,28 @@ LAWS_DB_PATH = BASE_DIR / "laws.db"
 
 BGE_MODEL_NAME = os.getenv("EMBEDDING_MODEL", "BAAI/bge-base-en-v1.5")
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+DEFAULT_STARTUP_QUERY = "Dr. Mark Rendell Chief Financial Officer Sue Hann fund balance"
 
 COLLECTIONS_MAP = {
     "transcripts": "transcripts",
     "meetings": "meeting_documents",
     "laws": "florida_laws",
 }
+
+
+def load_bge_encoder() -> Any:
+    """
+    Load SentenceTransformer cleanly:
+      1. Try local HuggingFace cache first (`local_files_only=True`) so offline/sandboxed
+         first example queries execute immediately without 75-second HTTP retry stalls.
+      2. If not cached yet (first-time online setup), download and cache normally.
+    """
+    from sentence_transformers import SentenceTransformer
+
+    try:
+        return SentenceTransformer(BGE_MODEL_NAME, local_files_only=True)
+    except Exception:
+        return SentenceTransformer(BGE_MODEL_NAME)
 
 
 def format_timestamp(seconds: float | int | None) -> str:
@@ -183,7 +199,16 @@ def format_result(col_key: str, rank: int, item: dict[str, Any]) -> str:
         fname = meta.get("file_name", "Unknown File")
         ftype = meta.get("file_type", "")
         lines.append(f"Meeting : {title} ({date})")
-        lines.append(f"File    : {fname} ({ftype})")
+        file_line = f"File    : {fname} ({ftype})"
+        if meta.get("sheet_tab"):
+            file_line += f" | Tab: {meta['sheet_tab']}"
+        if meta.get("timestamp_or_page"):
+            file_line += f" | Ref: {meta['timestamp_or_page']}"
+        lines.append(file_line)
+        if meta.get("verified_speaker"):
+            lines.append(f"Speaker : {meta['verified_speaker']}")
+        if meta.get("direct_url"):
+            lines.append(f"Link    : {meta['direct_url']}")
     elif col_key == "laws":
         sec = meta.get("section", "")
         chap = meta.get("chapter", "")
@@ -195,6 +220,61 @@ def format_result(col_key: str, rank: int, item: dict[str, Any]) -> str:
     snippet = doc if len(doc) <= 900 else doc[:900] + " ..."
     lines.append(f"Excerpt :\n{snippet}")
     return "\n".join(lines)
+
+
+def run_query(
+    query: str,
+    collection: str = "all",
+    top_k: int = 5,
+    keyword: bool = False,
+) -> None:
+    """Execute a search query across one or all ChromaDB collections and print results."""
+    ensure_database_unpacked()
+    import chromadb
+
+    client = chromadb.PersistentClient(path=str(CHROMA_STORAGE_PATH))
+    target_keys = (
+        list(COLLECTIONS_MAP.keys()) if collection == "all" else [collection]
+    )
+
+    use_keyword = keyword
+    query_embedding: list[float] | None = None
+
+    if not use_keyword:
+        try:
+            model = load_bge_encoder()
+            prefixed = f"{BGE_QUERY_PREFIX}{query.strip()}"
+            query_embedding = model.encode(
+                [prefixed], normalize_embeddings=True
+            )[0].tolist()
+        except Exception as e:
+            print(
+                f"[Info] Semantic model unavailable ({e}); falling back to fast keyword search."
+            )
+            use_keyword = True
+
+    print("=" * 76)
+    print(f" SEARCH QUERY: {query!r} | Mode: {'KEYWORD' if use_keyword else 'SEMANTIC AI'}")
+    print("=" * 76)
+
+    for key in target_keys:
+        col_name = COLLECTIONS_MAP[key]
+        try:
+            col = client.get_collection(col_name)
+        except Exception as e:
+            print(f"\n[!] Collection {col_name!r} not found: {e}")
+            continue
+
+        if use_keyword or query_embedding is None:
+            hits = keyword_search_collection(col, query, top_k=top_k)
+        else:
+            hits = semantic_search_collection(col, query_embedding, top_k=top_k)
+
+        print(f"\n>>> Collection: {col_name} ({len(hits)} top matches)")
+        if not hits:
+            print("    No matching chunks found.")
+        for idx, hit in enumerate(hits, 1):
+            print(format_result(key, idx, hit))
 
 
 def main() -> None:
@@ -224,66 +304,37 @@ def main() -> None:
     parser.add_argument(
         "--stats",
         action="store_true",
-        help="Show database statistics and exit",
+        help="Show database statistics (combine with a query or --warmup to also populate sample results)",
+    )
+    parser.add_argument(
+        "--warmup",
+        action="store_true",
+        help="Run the default startup example query to warm the embedding cache and populate sample records",
     )
     args = parser.parse_args()
 
     ensure_database_unpacked()
 
-    if args.stats or not args.query.strip():
+    if args.stats:
         print_stats()
-        if not args.query.strip():
-            print("\nTip: Pass a search query, e.g.:")
-            print('  python search_db.py "cell phone policy"')
+        if not args.warmup and not args.query.strip():
+            return
+
+    active_query = args.query.strip() or (DEFAULT_STARTUP_QUERY if args.warmup else "")
+    if not active_query:
+        # When invoked with no arguments at all, display stats AND run an initial startup query
+        # so first-time users immediately see populated results.
+        print_stats()
+        print("\n[Startup Warm-Up] Running initial example query to populate live sample records...")
+        run_query(DEFAULT_STARTUP_QUERY, collection=args.collection, top_k=2, keyword=args.keyword)
         return
 
-    import chromadb
-
-    client = chromadb.PersistentClient(path=str(CHROMA_STORAGE_PATH))
-    target_keys = (
-        list(COLLECTIONS_MAP.keys()) if args.collection == "all" else [args.collection]
+    run_query(
+        active_query,
+        collection=args.collection,
+        top_k=args.top_k,
+        keyword=args.keyword,
     )
-
-    use_keyword = args.keyword
-    query_embedding: list[float] | None = None
-
-    if not use_keyword:
-        try:
-            from sentence_transformers import SentenceTransformer
-
-            model = SentenceTransformer(BGE_MODEL_NAME)
-            prefixed = f"{BGE_QUERY_PREFIX}{args.query.strip()}"
-            query_embedding = model.encode(
-                [prefixed], normalize_embeddings=True
-            )[0].tolist()
-        except Exception as e:
-            print(
-                f"[Info] Semantic model unavailable ({e}); falling back to fast keyword search."
-            )
-            use_keyword = True
-
-    print("=" * 76)
-    print(f" SEARCH QUERY: {args.query!r} | Mode: {'KEYWORD' if use_keyword else 'SEMANTIC AI'}")
-    print("=" * 76)
-
-    for key in target_keys:
-        col_name = COLLECTIONS_MAP[key]
-        try:
-            col = client.get_collection(col_name)
-        except Exception as e:
-            print(f"\n[!] Collection {col_name!r} not found: {e}")
-            continue
-
-        if use_keyword or query_embedding is None:
-            hits = keyword_search_collection(col, args.query, top_k=args.top_k)
-        else:
-            hits = semantic_search_collection(col, query_embedding, top_k=args.top_k)
-
-        print(f"\n>>> Collection: {col_name} ({len(hits)} top matches)")
-        if not hits:
-            print("    No matching chunks found.")
-        for idx, hit in enumerate(hits, 1):
-            print(format_result(key, idx, hit))
 
 
 if __name__ == "__main__":

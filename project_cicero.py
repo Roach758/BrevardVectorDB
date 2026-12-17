@@ -89,8 +89,10 @@ def fetch_system_telemetry(api_url: str) -> dict[str, Any]:
         pass
 
     try:
+        from unpack_db import ensure_database_unpacked
         from db import get_archive_stats, init_databases
 
+        ensure_database_unpacked()
         init_databases()
         return {
             "api_online": False,
@@ -165,7 +167,7 @@ def local_direct_keyword_search(
     results: list[dict[str, Any]] = []
 
     for k in keys:
-        if k != "transcripts" and speaker_needle:
+        if k == "laws" and speaker_needle:
             continue
         try:
             col = col_builders[k]()
@@ -213,15 +215,23 @@ def local_direct_keyword_search(
                 )
         elif k == "meetings":
             for doc, meta in zip(matched_docs, matched_metas):
+                v_spk = str(meta.get("verified_speaker") or "")
+                if speaker_needle and speaker_needle not in v_spk.lower():
+                    continue
                 fname = meta.get("file_name", "Document")
                 ftype = str(meta.get("file_type", "")).upper()
+                d_url = str(meta.get("direct_url") or "")
+                click_url = d_url if d_url.startswith("http") else ""
                 results.append(
                     {
                         "collection": "meetings",
                         "reference": f"{fname} ({ftype})" if ftype else fname,
                         "title": meta.get("meeting_title") or meta.get("folder_name") or "Agenda Packet",
+                        "url": click_url,
+                        "timestamped_url": click_url,
                         "upload_date": meta.get("meeting_date", ""),
                         "channel": ftype or "DOCUMENT",
+                        "speakers": v_spk,
                         "score": 1.0,
                         "text": doc,
                     }
@@ -894,6 +904,7 @@ st.markdown(
 with st.form("search_form", clear_on_submit=False):
     query = st.text_input(
         "Query Statement or Exact Phrase",
+        value="fund balance reserve",
         placeholder="e.g., fund balance reserve requirement  OR  1006.07  OR  performance bonus",
     )
 
@@ -1017,6 +1028,44 @@ if search_submitted:
                     f"{payload.get('total_matches', 0)} match(es)."
                 )
 
+# Auto-run initial warm-up query on startup so Retrieved Records populates immediately
+if st.session_state.get("last_results") is None:
+    startup_q = (query or "fund balance reserve").strip()
+    t_start = time.perf_counter()
+    try:
+        if api_online:
+            resp = requests.post(
+                f"{api_url}/search",
+                json={
+                    "query": startup_q,
+                    "collection": "all",
+                    "mode": "top_k",
+                    "top_k": 6,
+                    "min_score": float(min_score),
+                    "speaker": None,
+                },
+                timeout=30,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            payload["elapsed_ms"] = (time.perf_counter() - t_start) * 1000.0
+            payload["engine"] = "fastapi"
+        else:
+            payload = local_direct_keyword_search(
+                query=startup_q,
+                collection_key="all",
+                top_k=6,
+                speaker_filter=None,
+            )
+            payload["elapsed_ms"] = (time.perf_counter() - t_start) * 1000.0
+            payload["engine"] = "local-direct"
+        st.session_state["last_results"] = payload
+        log_ui_action(
+            f"Initial startup query '{startup_q}' populated {payload.get('total_matches', 0)} record(s)."
+        )
+    except Exception as exc:
+        log_ui_action(f"Initial startup query skipped: {exc}", level="WARN")
+
 # Render active search results cleanly across reruns
 active_payload = st.session_state.get("last_results")
 if active_payload is not None:
@@ -1065,8 +1114,11 @@ if active_payload is not None:
                 meta_tokens.append(f"{start_ts}–{end_ts}")
                 if item.get("speakers"):
                     meta_tokens.append(html.escape(str(item["speakers"])))
-            elif item.get("reference"):
-                meta_tokens.append(html.escape(str(item["reference"])))
+            else:
+                if item.get("speakers"):
+                    meta_tokens.append(html.escape(str(item["speakers"])))
+                if item.get("reference"):
+                    meta_tokens.append(html.escape(str(item["reference"])))
 
             score_val = float(item.get("score", 0.0))
             meta_tokens.append(f"SCORE {score_val:.3f}")
@@ -1074,10 +1126,14 @@ if active_payload is not None:
             watch_cta = ""
             if item.get("timestamped_url"):
                 t_url = html.escape(str(item["timestamped_url"]))
-                start_ts = format_timestamp(item.get("start_time", 0))
+                if col_type == "transcripts":
+                    start_ts = format_timestamp(item.get("start_time", 0))
+                    cta_label = f"Open {start_ts} ↗"
+                else:
+                    cta_label = "Open Source ↗"
                 watch_cta = (
                     f'<a class="result-watch-link" href="{t_url}" '
-                    f'target="_blank" rel="noopener noreferrer">Open {start_ts} ↗</a>'
+                    f'target="_blank" rel="noopener noreferrer">{cta_label}</a>'
                 )
 
             safe_title = html.escape(str(item.get("title", "Record")))
